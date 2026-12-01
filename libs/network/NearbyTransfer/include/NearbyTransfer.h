@@ -89,6 +89,7 @@ class EspNowTransport {
   EspNowTransport(const EspNowTransport&) = delete;
   EspNowTransport& operator=(const EspNowTransport&) = delete;
 
+  // Shares only a connected STA on the same channel; other active Wi-Fi modes fail closed.
   bool begin(uint8_t channel);
   void end();
   bool send(const uint8_t* destinationMac, const uint8_t* data, size_t length);
@@ -110,6 +111,7 @@ class EspNowTransport {
   uint8_t eventHead_ = 0;
   uint8_t eventCount_ = 0;
   uint8_t channel_ = 0;
+  bool ownsWifi_ = false;
   std::atomic<bool> overflow_{false};
   std::atomic<bool> started_{false};
 };

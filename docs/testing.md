@@ -135,6 +135,18 @@ report decode into key events, auto-reconnect, scanning and teardown order.
 The fake has no radio, so pairing, link timing and memory use still need a
 device.
 
+## Nearby transfer Wi-Fi ownership
+
+```sh
+sh libs/network/NearbyTransfer/test/host/run.sh
+```
+
+The host suite compiles the production ESP-NOW transport against a small radio
+stub and checks that it owns Wi-Fi only when the radio was off, can share only an
+already-connected station using the same channel, rejects incompatible modes,
+and leaves a shared Wi-Fi connection untouched on normal and failed shutdown.
+It does not exercise the S3 radio, Wi-Fi/BLE coexistence, throughput, or
+filesystem behavior; those still need device validation.
 ## Frontlight driver
 
 ```sh

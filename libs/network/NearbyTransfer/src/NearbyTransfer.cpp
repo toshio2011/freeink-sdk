@@ -1,4 +1,5 @@
 #include "NearbyTransfer.h"
+#include "WifiRadioPolicy.h"
 
 #include <algorithm>
 #include <cstring>
@@ -136,11 +137,46 @@ bool EspNowTransport::begin(const uint8_t channel) {
 #if defined(ARDUINO_ARCH_ESP32) && !defined(SIMULATOR)
   eventMutex_ = xSemaphoreCreateMutex();
   if (!eventMutex_) return false;
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(false);
-  WiFi.setSleep(false);
-  if (esp_wifi_set_channel(channel_, WIFI_SECOND_CHAN_NONE) != ESP_OK || esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK ||
-      esp_now_init() != ESP_OK) {
+
+  detail::WifiMode wifiMode = detail::WifiMode::Unknown;
+  switch (WiFi.getMode()) {
+    case WIFI_MODE_NULL:
+      wifiMode = detail::WifiMode::Off;
+      break;
+    case WIFI_MODE_STA:
+      wifiMode = detail::WifiMode::Station;
+      break;
+    case WIFI_MODE_AP:
+      wifiMode = detail::WifiMode::AccessPoint;
+      break;
+    case WIFI_MODE_APSTA:
+      wifiMode = detail::WifiMode::StationAccessPoint;
+      break;
+  }
+  const detail::WifiRadioPlan radioPlan = detail::planWifiRadio(
+      wifiMode, WiFi.status() == WL_CONNECTED, channel, static_cast<uint8_t>(WiFi.channel()));
+  if (!radioPlan.allowed) {
+    end();
+    return false;
+  }
+  channel_ = radioPlan.channel;
+  ownsWifi_ = radioPlan.ownsRadio;
+
+  if (ownsWifi_) {
+    if (!WiFi.mode(WIFI_STA)) {
+      ownsWifi_ = false;
+      end();
+      return false;
+    }
+    WiFi.disconnect(false);
+    WiFi.setSleep(false);
+    if (esp_wifi_set_channel(channel_, WIFI_SECOND_CHAN_NONE) != ESP_OK || esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) {
+      end();
+      return false;
+    }
+  }
+
+  if (esp_now_init() != ESP_OK) {
     end();
     return false;
   }
@@ -176,8 +212,11 @@ void EspNowTransport::end() {
     vSemaphoreDelete(eventMutex);
     eventMutex_ = nullptr;
   }
-  WiFi.disconnect(false);
-  WiFi.mode(WIFI_OFF);
+  if (ownsWifi_) {
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_OFF);
+    ownsWifi_ = false;
+  }
 #endif
   eventHead_ = 0;
   eventCount_ = 0;

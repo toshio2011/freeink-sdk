@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <esp_task_wdt.h>
+#include <freertos/FreeRTOS.h>
 #include <mutex>
 
 extern "C" bool tud_mounted(void);
@@ -27,7 +29,14 @@ UsbMassStorage* gOwner = nullptr;
 FsBlockDeviceInterface* gDev = nullptr;
 uint32_t gConfiguredSectors = 0;
 constexpr uint16_t kBlockSize = 512;
+constexpr size_t kSectorsPerWatchdogYield = 16;
+// NOOIR_USB_MSC_WDT_CHUNKED_IO
 uint8_t gSectorScratch[kBlockSize];
+
+void serviceTransferWatchdog() {
+  if (esp_task_wdt_status(nullptr) == ESP_OK) (void)esp_task_wdt_reset();
+  taskYIELD();
+}
 
 bool isRangeValid(FsBlockDeviceInterface* dev, const uint32_t lba, const uint32_t offset, const uint32_t bufsize) {
   if (!dev || bufsize == 0) return false;
@@ -53,12 +62,21 @@ int32_t mscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
   uint64_t cursor = start;
 
   if ((offset % kBlockSize) == 0 && (bufsize % kBlockSize) == 0) {
-    const size_t sectors = bufsize / kBlockSize;
-    if (!dev->readSectors(static_cast<Sector_t>(start / kBlockSize), output, sectors)) {
-      if (owner) owner->markIoError();
-      return -1;
+    size_t sectors = bufsize / kBlockSize;
+    Sector_t sector = static_cast<Sector_t>(start / kBlockSize);
+    while (sectors > 0) {
+      const size_t count = std::min(sectors, kSectorsPerWatchdogYield);
+      if (!dev->readSectors(sector, output, count)) {
+        if (owner) owner->markIoError();
+        return -1;
+      }
+      output += count * kBlockSize;
+      sector += count;
+      sectors -= count;
+      serviceTransferWatchdog();
     }
   } else {
+    uint32_t sectorsSinceYield = 0;
     while (remaining > 0) {
       const auto sector = static_cast<Sector_t>(cursor / kBlockSize);
       const size_t within = static_cast<size_t>(cursor % kBlockSize);
@@ -71,6 +89,10 @@ int32_t mscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
       output += count;
       cursor += count;
       remaining -= count;
+      if (++sectorsSinceYield >= kSectorsPerWatchdogYield && remaining > 0) {
+        serviceTransferWatchdog();
+        sectorsSinceYield = 0;
+      }
     }
   }
 
@@ -94,12 +116,21 @@ int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsiz
   uint64_t cursor = start;
 
   if ((offset % kBlockSize) == 0 && (bufsize % kBlockSize) == 0) {
-    const size_t sectors = bufsize / kBlockSize;
-    if (!dev->writeSectors(static_cast<Sector_t>(start / kBlockSize), input, sectors)) {
-      if (owner) owner->markIoError();
-      return -1;
+    size_t sectors = bufsize / kBlockSize;
+    Sector_t sector = static_cast<Sector_t>(start / kBlockSize);
+    while (sectors > 0) {
+      const size_t count = std::min(sectors, kSectorsPerWatchdogYield);
+      if (!dev->writeSectors(sector, input, count)) {
+        if (owner) owner->markIoError();
+        return -1;
+      }
+      input += count * kBlockSize;
+      sector += count;
+      sectors -= count;
+      serviceTransferWatchdog();
     }
   } else {
+    uint32_t sectorsSinceYield = 0;
     while (remaining > 0) {
       const auto sector = static_cast<Sector_t>(cursor / kBlockSize);
       const size_t within = static_cast<size_t>(cursor % kBlockSize);
@@ -116,15 +147,16 @@ int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsiz
       input += count;
       cursor += count;
       remaining -= count;
+      if (++sectorsSinceYield >= kSectorsPerWatchdogYield && remaining > 0) {
+        serviceTransferWatchdog();
+        sectorsSinceYield = 0;
+      }
     }
   }
 
-  // One checked sync per USB buffer, not per sector. SDCardManager uses shared
-  // SPI (writeSectors already stops the transfer) or synchronous SDMMC, so
-  // their sync is a no-op here. Keep it for other block devices: Arduino USBMSC
-  // has no SYNCHRONIZE CACHE hook. Dedicated SPI must stop its stream before we
-  // can acknowledge a checked write; deferring that until eject would weaken
-  // it.
+  // USBMSC has no SYNCHRONIZE CACHE callback. Keep one checked sync per USB
+  // buffer so block devices with deferred writes are durable before success is
+  // reported; SDMMC implementations may complete this synchronously.
   if (!dev->syncDevice()) {
     if (owner) owner->markIoError();
     return -1;

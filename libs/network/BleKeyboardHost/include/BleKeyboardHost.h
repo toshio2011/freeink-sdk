@@ -48,15 +48,35 @@ enum class SpecialKey : uint8_t {
   PageDown,
 };
 
-// One decoded key press (or auto-repeat). `pressed` is always true today — the
-// host emits on the press edge and synthesizes repeats while a key is held; key
-// releases are tracked internally for repeat but not surfaced.
+enum class KeyPhase : uint8_t { Press = 0, Repeat = 1, Release = 2 };
+
+enum class CaptureRejectReason : uint8_t {
+  None = 0,
+  DescriptorLength = 1,
+  InvalidTouchReport = 2,
+  EventQueueFull = 3,
+  UnsupportedReport = 4,
+};
+
+enum class InputPreset : uint8_t { GenericHid = 0, YiserJ6Ring = 1 };
+
+// One decoded HID edge. The legacy `pressed` member remains available to
+// existing SDK callers; `phase` additionally exposes a release boundary to
+// apps that need held-button semantics. The central never synthesizes key
+// repeats for held page-turn remotes.
 struct KeyEvent {
   char ch = 0;                          // printable ASCII, or 0 for a special key
   uint8_t keycode = 0;                  // raw HID usage id
   uint8_t mods = 0;                     // HID modifier bitmask (ctrl/shift/alt/gui)
   SpecialKey special = SpecialKey::None;
   bool pressed = true;
+  KeyPhase phase = KeyPhase::Press;
+  uint8_t usagePage = 0;
+  bool specialNormalized = false;
+  bool learnedIdentityValid = false;
+  uint8_t learnedIdentityKind = 0xFF;
+  uint8_t learnedIdentityValue = 0;
+  uint8_t captureRejectReason = 0;
 };
 
 // One button edge read from the report BYTES, next to the key decode. Its
@@ -123,6 +143,18 @@ class BleKeyboardHost {
   // pairing list. Safe to call once. Returns false if BLE init failed or the
   // capability is compiled out.
   bool begin(const char* hostName = "FreeInk");
+
+  using ConnectionPermissionCallback = bool (*)();
+  // One app-owned admission predicate gates manual sessions and reconnects.
+  void setConnectionPermissionCallback(ConnectionPermissionCallback callback) {
+    permissionCallback_.store(callback, std::memory_order_release);
+  }
+  void setInputPreset(InputPreset preset) { inputPreset_.store(preset, std::memory_order_release); }
+  void setGenericLearningCapture(bool enabled) {
+    genericLearningCapture_.store(enabled, std::memory_order_release);
+  }
+  // Discard queued and held input at an app lifecycle boundary.
+  void resetInputState();
 
   // Fully tear down the BLE stack: stop scanning, drop the link, delete the
   // connection task, and NimBLEDevice::deinit() so the NimBLE host + controller
@@ -231,13 +263,14 @@ class BleKeyboardHost {
 
  private:
   bool connectInternal(const char* addr, bool explicitRequest);
+  bool connectionPermissionAllowed() const;
   // Raw ring push; the caller holds the ring lock. Refused (false) unless `keep`
   // slots stay free after it: a press keeps one for its own release.
   bool pushRawLocked(uint32_t code, bool pressed, uint32_t atMs, uint8_t keycode, uint8_t mods, uint8_t keep,
                      bool wasRest = false);
   void ingestRawEdge(const uint8_t* data, size_t len, uint32_t now, uint32_t lastMs);
-  void enqueue(const KeyEvent& ev);    // ring push (spinlock-guarded)
-  void emitUsage(uint8_t usage, uint8_t mods);  // translate + enqueue
+  bool enqueue(const KeyEvent& ev);    // ring push (spinlock-guarded)
+  void emitUsage(uint8_t usage, uint8_t mods, uint8_t usagePage, KeyPhase phase);
   void persistBonds();
   void loadBonds();
   BleKeyboardHost() = default;
@@ -266,6 +299,10 @@ class BleKeyboardHost {
   // Atomic: read from other tasks (isRunning) while end() clears it after
   // raising the stopping flag.
   std::atomic<bool> begun_{false};
+  std::atomic<ConnectionPermissionCallback> permissionCallback_{nullptr};
+  std::atomic<InputPreset> inputPreset_{InputPreset::GenericHid};
+  std::atomic<bool> genericLearningCapture_{false};
+  bool captureQueueOverflow_ = false;  // guarded by g_mux; reported once from popKey()
 
   // Key auto-repeat: HID delivers one report per state change, so holding a key
   // (backspace, arrows) only sends a single press. The backend records the held
@@ -274,7 +311,9 @@ class BleKeyboardHost {
   volatile uint8_t heldMods_ = 0;
   volatile uint32_t heldSince_ = 0;
   volatile uint32_t lastRepeat_ = 0;
+  KeyEvent lastHeldEvent_{};
   uint8_t prevKeys_[6] = {0};  // backend-task only
+  uint8_t prevMods_ = 0;       // backend-task only
 
   // Raw button edges (RawButtonEvent), their own ring. rawCode_ is the button the
   // last frame held (0 = none); rawReports_ counts frames that repeated it, which

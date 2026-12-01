@@ -64,6 +64,9 @@ constexpr uint8_t kKeyboardConsumerMap[] = {
 };
 
 int g_inputReport = -1;
+bool g_testAdmissionAllowed = false;
+
+bool allowTestAdmission() { return g_testAdmissionAllowed; }
 
 void serveRemote(const uint8_t* map, size_t len) {
   const int mapChar = fakeble::addCharacteristic(0x2A4B, true, false, false);
@@ -80,6 +83,7 @@ int drainKeys(uint8_t* lastKeycode = nullptr) {
   int count = 0;
   freeink::KeyEvent ev;
   while (host().popKey(ev)) {
+    if (ev.captureRejectReason != 0 || ev.phase == freeink::KeyPhase::Release) continue;
     ++count;
     if (lastKeycode != nullptr) *lastKeycode = ev.keycode;
   }
@@ -105,8 +109,36 @@ void testKeyboardPressIsOneKeyEvent() {
   CHECK(host().popKey(ev));
   CHECK(ev.keycode == 0x4B);
   CHECK(ev.special == freeink::SpecialKey::PageUp);
+  CHECK(ev.phase == freeink::KeyPhase::Press);
+  CHECK(ev.pressed);
+  CHECK(ev.usagePage == 0x07);
+  CHECK(ev.specialNormalized);
+  CHECK(ev.learnedIdentityValid && ev.learnedIdentityKind == 2 && ev.learnedIdentityValue == 0x4B);
   sendKeys(0);  // released
+  CHECK(host().popKey(ev));
+  CHECK(ev.keycode == 0x4B && ev.phase == freeink::KeyPhase::Release && !ev.pressed);
   CHECK(!host().popKey(ev));
+}
+
+void testConnectionAdmissionCallbackGatesRadioWork() {
+  fakeble::resetWorld();
+  serveRemote(kKeyboardMap, sizeof kKeyboardMap);
+  g_testAdmissionAllowed = false;
+  host().setConnectionPermissionCallback(&allowTestAdmission);
+  CHECK(fakeble::beginHost());
+  host().startScan(1000);
+  CHECK(!host().isScanning());
+  CHECK(!host().connect(kRemote));
+  CHECK(fakeble::connectCalls() == 0);
+
+  g_testAdmissionAllowed = true;
+  host().startScan(1000);
+  CHECK(host().isScanning());
+  host().stopScan();
+  CHECK(fakeble::connectTo(kRemote));
+  CHECK(host().isConnected());
+
+  host().setConnectionPermissionCallback(nullptr);
 }
 
 // A peer that returns nothing for a search for the HID service UUID (Flic) still
@@ -925,6 +957,26 @@ void testRawEdgeNamesTheReportAndTheByte() {
   CHECK(host().popKey(key) && key.keycode == 0x02);  // the key path is unchanged
 }
 
+void testGenericLearningRejectsUnknownReportWithoutBreakingLegacyInput() {
+  const int in = connectBareRemote(3);
+  host().setGenericLearningCapture(true);
+  frame(in, {0x00, 0x02, 0x00});
+  freeink::KeyEvent event;
+  CHECK(host().popKey(event));
+  CHECK(event.captureRejectReason ==
+        static_cast<uint8_t>(freeink::CaptureRejectReason::UnsupportedReport));
+  frame(in, {0x00, 0x00, 0x00});
+  CHECK(!host().popKey(event));
+
+  host().setGenericLearningCapture(false);
+  frame(in, {0x00, 0x02, 0x00});
+  CHECK(host().popKey(event));
+  CHECK(event.captureRejectReason == 0 && event.keycode == 0x02 && event.phase == freeink::KeyPhase::Press);
+  frame(in, {0x00, 0x00, 0x00});
+  CHECK(host().popKey(event));
+  CHECK(event.keycode == 0x02 && event.phase == freeink::KeyPhase::Release);
+}
+
 void testKeyboardModifierByteIsNotTheButton() {
   fakeble::resetWorld();
   serveRemote(kKeyboardMap, sizeof kKeyboardMap);
@@ -964,6 +1016,8 @@ void testBareKeyArrayReadsByteZeroAsAKey() {
 
   freeink::KeyEvent ev;
   CHECK(host().popKey(ev) && ev.keycode == 0x4F && ev.special == freeink::SpecialKey::Right && ev.mods == 0);
+  CHECK(ev.phase == freeink::KeyPhase::Press && ev.usagePage == 0x07);
+  CHECK(host().popKey(ev) && ev.keycode == 0x4F && ev.phase == freeink::KeyPhase::Release);
   const std::vector<freeink::RawButtonEvent> edges = drainRaw();
   CHECK(edges.size() == 2);
   if (edges.size() != 2) return;
@@ -973,6 +1027,7 @@ void testBareKeyArrayReadsByteZeroAsAKey() {
   frame(in, {0, 0, 0, 0, 0, 0, 0x50, 0});  // Left Arrow, slot 4
   frame(in, {0, 0, 0, 0, 0, 0, 0, 0});
   CHECK(host().popKey(ev) && ev.keycode == 0x50);
+  CHECK(host().popKey(ev) && ev.keycode == 0x50 && ev.phase == freeink::KeyPhase::Release);
   frame(in, {0, 0x4F, 0, 0, 0, 0, 0, 0});  // 0x4F00 and 0x014F: above the map's
   frame(in, {0, 0, 0, 0, 0, 0, 0, 0});     // logical maximum, so not keys
   frame(in, {0x4F, 0x01, 0, 0, 0, 0, 0, 0});
@@ -1175,6 +1230,7 @@ void testRemoteButtonProfiles() {
 int main() {
   testRemoteButtonProfiles();
   testKeyboardPressIsOneKeyEvent();
+  testConnectionAdmissionCallbackGatesRadioWork();
   testHidFoundByListingWhenUuidSearchFails();
   testEndDuringPairingDoesNotDeleteTaskInsideNimble(fakeble::Stage::Security);
   testEndDuringPairingDoesNotDeleteTaskInsideNimble(fakeble::Stage::Discovery);
@@ -1216,6 +1272,7 @@ int main() {
   testPriorityThatIsNotBondedActsAsFirst();
   testSelectedPlanAndBondedPickReplaceEachOther();
   testRawEdgeNamesTheReportAndTheByte();
+  testGenericLearningRejectsUnknownReportWithoutBreakingLegacyInput();
   testKeyboardModifierByteIsNotTheButton();
   testBareKeyArrayReadsByteZeroAsAKey();
   testKeyboardWithOtherInputsKeepsBootLayout();

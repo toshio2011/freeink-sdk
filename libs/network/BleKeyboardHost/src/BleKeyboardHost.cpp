@@ -78,6 +78,9 @@ std::atomic<bool> g_endBusy{false};
 // False while a link attempt or a link exists; set again by NimBLE's disconnect
 // callback. NimBLE only lets go of the client once that callback has run.
 std::atomic<bool> g_disconnectObserved{true};
+uint32_t g_lastPollAdmissionCheckMs = 0;
+bool g_pollAdmissionCheckValid = false;
+bool g_pollAdmissionAllowed = true;
 
 uint32_t g_lastReconnectMs = 0;
 uint8_t g_reconnectIdx = 0;
@@ -155,6 +158,7 @@ bool g_hasKeyboardPage = false;
 bool g_hasConsumerPage = false;
 uint8_t g_preferredByteIndex = 0xFF;  // byte the report map suggests holds the code
 uint8_t g_lastGenericCode = 0;        // last non-zero code seen on the generic path
+uint8_t g_lastGenericPage = 0;        // usage page associated with that code, when known
 volatile uint32_t g_lastReportMs = 0;  // millis() of the last HID notification (stale-release)
 // A keyboard whose Report Map has one Input item, a Keyboard-page array of 8- or
 // 16-bit slots (Flic Duo: four 16-bit slots, "4F 00 .." for Right Arrow), has no
@@ -784,16 +788,27 @@ void BleKeyboardHost::poll() {
   // tap into dozens of page turns. Instead, when reports stop arriving, age the held
   // key / last generic code out so one physical press == one event and the next press
   // (even of the same button) re-triggers. Covers both the keyboard and generic paths.
+  KeyEvent staleRelease{};
+  bool emitStaleRelease = false;
   portENTER_CRITICAL(&g_mux);
-  const uint8_t held = heldUsage_;
-  portEXIT_CRITICAL(&g_mux);
-  if ((held != 0 || g_lastGenericCode != 0) && (millis() - g_lastReportMs) > kReleaseTimeoutMs) {
-    portENTER_CRITICAL(&g_mux);
+  if ((heldUsage_ != 0 || g_lastGenericCode != 0) && (millis() - g_lastReportMs) > kReleaseTimeoutMs) {
+    if (lastHeldEvent_.keycode != 0) {
+      staleRelease = lastHeldEvent_;
+      staleRelease.pressed = false;
+      staleRelease.phase = KeyPhase::Release;
+      emitStaleRelease = true;
+    }
     heldUsage_ = 0;
+    lastHeldEvent_ = KeyEvent{};
     portEXIT_CRITICAL(&g_mux);
     memset(prevKeys_, 0, sizeof(prevKeys_));
+    prevMods_ = 0;
     g_lastGenericCode = 0;
+    g_lastGenericPage = 0;
+  } else {
+    portEXIT_CRITICAL(&g_mux);
   }
+  if (emitStaleRelease) enqueue(staleRelease);
 
   // Silence ends a raw button only on a remote that was streaming it; one that
   // sends a frame per edge is still holding and sends its own release. The
@@ -806,6 +821,21 @@ void BleKeyboardHost::poll() {
     rawReports_ = 0;
   }
   portEXIT_CRITICAL(&g_mux);
+
+  bool reconnectWorkPending = false;
+  portENTER_CRITICAL(&g_mux);
+  reconnectWorkPending = !connected_ && !g_connecting &&
+      (g_selectedAddr[0] != '\0' || g_bondedArmed || (g_autoReconnect && bondCount_ > 0));
+  portEXIT_CRITICAL(&g_mux);
+  if (reconnectWorkPending) {
+    const uint32_t now = millis();
+    if (!g_pollAdmissionCheckValid || now - g_lastPollAdmissionCheckMs >= 250) {
+      g_lastPollAdmissionCheckMs = now;
+      g_pollAdmissionAllowed = connectionPermissionAllowed();
+      g_pollAdmissionCheckValid = true;
+    }
+    if (!g_pollAdmissionAllowed) return;
+  }
 
   // Auto-reconnect to a bonded HID peripheral: the selected one while a plan is
   // armed (never another bond), otherwise each bond in turn.
@@ -836,7 +866,7 @@ void BleKeyboardHost::poll() {
   if (picked[0]) {
     stopScan();
     connectInternal(picked, /*explicitRequest=*/false);
-  } else if (scanForBonds && begun_ && clientReleased()) {  // end() may run on another task
+  } else if (scanForBonds && begun_ && clientReleased() && connectionPermissionAllowed()) {
     NimBLEScan* scan = NimBLEDevice::getScan();
     // Passive: an active scan holds a scannable bond's report until its scan response.
     scan->setActiveScan(false);
@@ -861,9 +891,9 @@ void BleKeyboardHost::poll() {
 
 // --- Discovery ---------------------------------------------------------------
 void BleKeyboardHost::startScan(uint32_t ms) {
-  if (!begun_) {
+  if (!begun_ || !connectionPermissionAllowed()) {
 #if FREEINK_BLE_HID_SCAN_DEBUG
-    Serial.println("[BleHid] scan start ignored: host not begun");
+    Serial.println("[BleHid] scan start ignored: host not begun or radio admission denied");
 #endif
     return;
   }
@@ -919,6 +949,11 @@ void BleKeyboardHost::releaseScanResults() {
 }
 
 // --- Connection --------------------------------------------------------------
+bool BleKeyboardHost::connectionPermissionAllowed() const {
+  const ConnectionPermissionCallback callback = permissionCallback_.load(std::memory_order_acquire);
+  return callback == nullptr || callback();
+}
+
 bool BleKeyboardHost::connect(const char* addr) { return connectInternal(addr, /*explicitRequest=*/true); }
 
 bool BleKeyboardHost::armSelectedPeerReconnect(const char* addr) {
@@ -971,7 +1006,7 @@ bool BleKeyboardHost::armBondedReconnect(const PickPolicy policy, const char* pr
 }
 
 bool BleKeyboardHost::connectInternal(const char* addr, const bool explicitRequest) {
-  if (!begun_ || !addr) return false;
+  if (!begun_ || !addr || !connectionPermissionAllowed()) return false;
   // The app's own request ends an automatic attempt still dialling, as a pairing scan does.
   if (explicitRequest && g_connecting && !stopConnectInFlight()) return false;
   if (!begun_ || !g_connTask || g_connecting) return false;  // end() may have run during the wait
@@ -1072,9 +1107,33 @@ bool BleKeyboardHost::popKey(KeyEvent& out) {
     out = ring_[ringTail_];
     ringTail_ = static_cast<uint8_t>((ringTail_ + 1) % kKeyQueueLen);
     got = true;
+  } else if (captureQueueOverflow_) {
+    out = KeyEvent{};
+    out.captureRejectReason = static_cast<uint8_t>(CaptureRejectReason::EventQueueFull);
+    captureQueueOverflow_ = false;
+    got = true;
   }
   portEXIT_CRITICAL(&g_mux);
   return got;
+}
+
+void BleKeyboardHost::resetInputState() {
+  portENTER_CRITICAL(&g_mux);
+  ringHead_ = ringTail_ = 0;
+  captureQueueOverflow_ = false;
+  heldUsage_ = heldMods_ = 0;
+  lastHeldEvent_ = KeyEvent{};
+  rawHead_ = rawTail_ = 0;
+  rawCode_ = 0;
+  rawReports_ = 0;
+  rawDropped_ = false;
+  rawGuessed_ = false;
+  portEXIT_CRITICAL(&g_mux);
+  memset(prevKeys_, 0, sizeof(prevKeys_));
+  prevMods_ = 0;
+  rawRestCount_ = 0;
+  g_lastGenericCode = 0;
+  g_lastGenericPage = 0;
 }
 
 bool BleKeyboardHost::popRawButton(RawButtonEvent& out) {
@@ -1107,35 +1166,57 @@ bool BleKeyboardHost::pushRawLocked(const uint32_t code, const bool pressed, con
   return true;
 }
 
-void BleKeyboardHost::enqueue(const KeyEvent& ev) {
+bool BleKeyboardHost::enqueue(const KeyEvent& ev) {
+  bool queued = false;
   portENTER_CRITICAL(&g_mux);
   const uint8_t next = static_cast<uint8_t>((ringHead_ + 1) % kKeyQueueLen);
   if (next != ringTail_) {  // drop on overflow rather than block
     ring_[ringHead_] = ev;
     ringHead_ = next;
+    queued = true;
+  } else if (genericLearningCapture_.load(std::memory_order_acquire)) {
+    captureQueueOverflow_ = true;
   }
   portEXIT_CRITICAL(&g_mux);
+  return queued;
 }
 
-void BleKeyboardHost::emitUsage(uint8_t usage, uint8_t mods) {
+void BleKeyboardHost::emitUsage(const uint8_t usage, const uint8_t mods, const uint8_t usagePage,
+                                const KeyPhase phase) {
   if (usage == 0) return;
-  char ch;
-  SpecialKey special;
-  // Best-effort translation: known keyboard usages get a char / SpecialKey. Unknown
-  // codes (page-turner consumer codes, vendor layouts) still surface with keycode set
-  // so a capture-then-assign UI can bind them — hidTranslate already zeroes ch/special.
-  hidTranslate(usage, mods, ch, special);
-  KeyEvent ev;
+  char ch = 0;
+  SpecialKey special = SpecialKey::None;
+  // Translation is limited to a known keyboard usage page. Unknown/vendor bytes
+  // retain their legacy keycode identity but are not presented as safe HID learns.
+  if (usagePage == 0x07 || usagePage == 0) hidTranslate(usage, mods, ch, special);
+  KeyEvent ev{};
   ev.ch = ch;
   ev.keycode = usage;
   ev.mods = mods;
   ev.special = special;
-  ev.pressed = true;
-  if (framePressUsage_ == 0) {  // the key a raw press of this frame carries
+  ev.pressed = phase != KeyPhase::Release;
+  ev.phase = phase;
+  ev.usagePage = usagePage;
+  ev.specialNormalized = usagePage == 0x07 && special != SpecialKey::None;
+  if (usagePage == 0x07 || usagePage == 0x0C) {
+    ev.learnedIdentityValid = true;
+    ev.learnedIdentityKind = usagePage == 0x07 ? 2 : 3;
+    ev.learnedIdentityValue = usage;
+  }
+  if (phase == KeyPhase::Press) {
+    portENTER_CRITICAL(&g_mux);
+    lastHeldEvent_ = ev;
+    portEXIT_CRITICAL(&g_mux);
+  } else if (phase == KeyPhase::Release) {
+    portENTER_CRITICAL(&g_mux);
+    if (lastHeldEvent_.keycode == usage && lastHeldEvent_.usagePage == usagePage) lastHeldEvent_ = KeyEvent{};
+    portEXIT_CRITICAL(&g_mux);
+  }
+  if (phase == KeyPhase::Press && framePressUsage_ == 0) {  // raw press of this frame
     framePressUsage_ = usage;
     framePressMods_ = mods;
   }
-  enqueue(ev);
+  (void)enqueue(ev);
 }
 
 // --- Internal hooks from the BLE backend -------------------------------------
@@ -1195,6 +1276,18 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
   bool emittedKb = false;
   bool keyHeld = false;  // the key slots still hold a key from an earlier report
   if (keyboardShaped) {
+    // Surface key-up before key-down when a device swaps directly between two
+    // usages in consecutive reports.
+    for (int i = 0; i < 6; ++i) {
+      const uint8_t oldKey = prevKeys_[i];
+      if (oldKey == 0 || oldKey == 0x01) continue;
+      bool stillDown = false;
+      for (int j = 0; j < 6; ++j) {
+        if (keys[j] == oldKey) { stillDown = true; break; }
+      }
+      if (!stillDown) emitUsage(oldKey, prevMods_, 0x07, KeyPhase::Release);
+    }
+
     // Emit a press for every key newly present versus the previous report.
     for (int i = 0; i < 6; ++i) {
       const uint8_t k = keys[i];
@@ -1207,7 +1300,7 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
         }
       }
       if (!wasDown) {
-        emitUsage(k, mod);
+        emitUsage(k, mod, 0x07, KeyPhase::Press);
         emittedKb = true;
       }
     }
@@ -1230,6 +1323,7 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
     portEXIT_CRITICAL(&g_mux);
 
     memcpy(prevKeys_, keys, sizeof(prevKeys_));
+    prevMods_ = mod;
   }
 
   // --- Generic fallback for non-keyboard remotes -----------------------------
@@ -1244,6 +1338,8 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
   if (tryGeneric) {
     size_t codeIdx = 0;
     const uint8_t code = extractPrimaryCode(p, n, &codeIdx);
+    const uint8_t previousCode = g_lastGenericCode;
+    const uint8_t previousPage = g_lastGenericPage;
     // Gamepad-style modes keep constant bits in the button byte and only clear
     // the pressed bit on release (ino gamebrick mode T: 0x13 pressed -> 0x12
     // released, bit0 is the button). "code changed" alone emits a phantom
@@ -1255,7 +1351,15 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
     // human-separated presses.
     const bool pressEdge = code != 0 && code != g_lastGenericCode && (code & ~g_lastGenericCode) != 0;
     const bool releaseEdge = code != 0 && code != g_lastGenericCode && (code & ~g_lastGenericCode) == 0;
-    if (codeIdx == 0 && n >= 5) {
+    const bool axisPad = codeIdx == 0 && n >= 5;
+    const uint8_t genericPage = !keyboardShaped && g_hasConsumerPage ? 0x0C
+                                : !keyboardShaped && g_hasKeyboardPage ? 0x07
+                                                                       : 0;
+    if (!axisPad && previousCode != 0 && code != previousCode &&
+        (previousPage != 0 || !genericLearningCapture_.load(std::memory_order_acquire))) {
+      emitUsage(previousCode, 0, previousPage, KeyPhase::Release);
+    }
+    if (axisPad) {
       frameAxisPad_ = true;
       // Gamepad/axis-pair mode (ino gamebrick T): byte 0 is a status byte whose
       // bit0 is "pressed" (0x13 press -> 0x12 release), bytes 1-4 are two 16-bit
@@ -1281,17 +1385,26 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
         };
         const uint8_t zonePair = zone(axis1) * 3 + zone(axis2);
         if (zonePair != 4) {  // 4 = both centered: nothing to bind
-          emitUsage(0x40 + zonePair, 0);
+          emitUsage(static_cast<uint8_t>(0x40 + zonePair), 0, 0, KeyPhase::Press);
         }
       }
     } else if (pressEdge) {
       // Value-coded remotes (e.g. "01 00 00" press, all-zero release): the code
       // byte IS the identity; emit on the press edge as before.
-      emitUsage(code, 0);
+      if (genericPage == 0 && genericLearningCapture_.load(std::memory_order_acquire)) {
+        KeyEvent rejected{};
+        rejected.captureRejectReason = static_cast<uint8_t>(CaptureRejectReason::UnsupportedReport);
+        (void)enqueue(rejected);
+      } else {
+        emitUsage(code, 0, genericPage, KeyPhase::Press);
+      }
     }
     g_lastGenericCode = code;
+    g_lastGenericPage = code == 0 ? 0 : genericPage;
   } else if (emittedKb) {
+    if (g_lastGenericCode != 0) emitUsage(g_lastGenericCode, 0, g_lastGenericPage, KeyPhase::Release);
     g_lastGenericCode = 0;
+    g_lastGenericPage = 0;
   }
   ingestRawEdge(data, len, now, lastMs);
 }
@@ -1559,6 +1672,10 @@ void BleKeyboardHost::onLinkDown() {
   connecting_ = false;
   connAddr_[0] = '\0';
   heldUsage_ = 0;
+  heldMods_ = 0;
+  lastHeldEvent_ = KeyEvent{};
+  ringHead_ = ringTail_ = 0;
+  captureQueueOverflow_ = false;
   // No button is held across a link drop, and the next remote may rest on other bytes.
   rawCode_ = 0;
   rawReports_ = 0;
@@ -1568,7 +1685,9 @@ void BleKeyboardHost::onLinkDown() {
   // A link that drops while a key is down never delivers its release. Forget the
   // key, so its first press on the next link reads as a press.
   memset(prevKeys_, 0, sizeof(prevKeys_));
+  prevMods_ = 0;
   g_lastGenericCode = 0;
+  g_lastGenericPage = 0;
 }
 
 void BleKeyboardHost::onConnectFailed(const char* reason) {
@@ -1667,6 +1786,7 @@ namespace freeink {
 bool BleKeyboardHost::begin(const char*) { return false; }
 bool BleKeyboardHost::end(uint32_t) { return true; }
 bool BleKeyboardHost::isStopping() const { return false; }
+bool BleKeyboardHost::connectionPermissionAllowed() const { return true; }
 void BleKeyboardHost::poll() {}
 void BleKeyboardHost::startScan(uint32_t) {}
 void BleKeyboardHost::stopScan() {}
@@ -1694,8 +1814,9 @@ void BleKeyboardHost::onConnectFailed(const char*) {}
 bool BleKeyboardHost::takeConnectFailure(char*, size_t) { return false; }
 void BleKeyboardHost::onPairingPasskey(uint32_t) {}
 bool BleKeyboardHost::takePairingPasskey(uint32_t&) { return false; }
-void BleKeyboardHost::enqueue(const KeyEvent&) {}
-void BleKeyboardHost::emitUsage(uint8_t, uint8_t) {}
+void BleKeyboardHost::resetInputState() {}
+bool BleKeyboardHost::enqueue(const KeyEvent&) { return false; }
+void BleKeyboardHost::emitUsage(uint8_t, uint8_t, uint8_t, KeyPhase) {}
 void BleKeyboardHost::persistBonds() {}
 bool BleKeyboardHost::firstSavedBond(PairedHidDevice&) { return false; }
 void BleKeyboardHost::loadBonds() {}

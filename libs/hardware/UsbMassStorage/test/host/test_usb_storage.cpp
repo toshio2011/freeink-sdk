@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <iostream>
+#include <esp_task_wdt.h>
+#include <freertos/FreeRTOS.h>
 #include <mutex>
 #include <thread>
 
@@ -24,7 +26,7 @@ extern "C" bool tud_disconnect() {
 }
 
 struct Card final : FsBlockDeviceInterface {
-  std::array<uint8_t, 2048> data{};
+  std::array<uint8_t, 64 * 512> data{};
   std::mutex mutex;
   std::condition_variable changed;
   bool holdWrite = false;
@@ -76,7 +78,43 @@ struct Card final : FsBlockDeviceInterface {
   }
 };
 
-int main() {
+
+static void testLargeAlignedTransfersYieldToWatchdog() {
+  freeink::UsbMassStorage storage;
+  Card card;
+  card.sectors = 40;
+  assert(storage.begin(&card));
+
+  std::array<uint8_t, 40 * 512> payload{};
+  payload.fill(0x6D);
+  const auto writesBefore = card.writes;
+  const auto syncsBefore = card.syncs;
+  const auto wdtBeforeWrite = freeink_usb_msc_test::watchdogResets;
+  const auto yieldsBeforeWrite = freeink_usb_msc_test::taskYields;
+  assert(USBMSC::write(0, 0, payload.data(), payload.size()) == static_cast<int32_t>(payload.size()));
+  assert(card.writes == writesBefore + 3);
+  assert(card.syncs == syncsBefore + 1);
+  assert(freeink_usb_msc_test::watchdogResets == wdtBeforeWrite + 3);
+  assert(freeink_usb_msc_test::taskYields == yieldsBeforeWrite + 3);
+
+  std::array<uint8_t, 40 * 512> readback{};
+  const auto readsBefore = card.reads;
+  const auto wdtBeforeRead = freeink_usb_msc_test::watchdogResets;
+  const auto yieldsBeforeRead = freeink_usb_msc_test::taskYields;
+  assert(USBMSC::read(0, 0, readback.data(), readback.size()) == static_cast<int32_t>(readback.size()));
+  assert(card.reads == readsBefore + 3);
+  assert(readback == payload);
+  assert(freeink_usb_msc_test::watchdogResets == wdtBeforeRead + 3);
+  assert(freeink_usb_msc_test::taskYields == yieldsBeforeRead + 3);
+  assert(storage.end());
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--large-transfer-only") == 0) {
+    testLargeAlignedTransfersYieldToWatchdog();
+    std::cout << "PASS: large aligned reads and writes yield to watchdog in 16-sector chunks\n";
+    return 0;
+  }
   freeink::UsbMassStorage storage;
   Card card;
   USB.beginOk = false;
