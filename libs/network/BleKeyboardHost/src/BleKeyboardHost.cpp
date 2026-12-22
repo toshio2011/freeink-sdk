@@ -24,11 +24,19 @@ BleKeyboardHost& BleKeyboardHost::getInstance() {
 
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <host/ble_gap.h>
+#include <host/ble_hs.h>
+#include <nimble/nimble_npl.h>
+#include <nimble/nimble_port.h>
 
+#include <atomic>
 #include <cstring>
 #include <string>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "HidKeymap.h"
+#include "internal/BleConnectionLifecycle.h"
 
 namespace freeink {
 namespace {
@@ -57,7 +65,26 @@ NimBLEClient* g_client = nullptr;
 // Connection task: connect() stores a target and notifies it; it runs the
 // blocking connect+pair+discover sequence off the main and NimBLE host tasks.
 TaskHandle_t g_connTask = nullptr;
-volatile bool g_connecting = false;
+std::atomic<bool> g_connecting{false};
+std::atomic<bool> g_targetPending{false};
+std::atomic<bool> g_disconnectRequested{false};
+std::atomic<bool> g_teardownPending{false};
+std::atomic<bool> g_workerStopped{false};
+std::atomic<bool> g_workerTeardownReady{false};
+std::atomic<bool> g_disconnectObserved{false};
+std::atomic<bool> g_disconnectPending{false};
+std::atomic<uint32_t> g_callbacksInFlight{0};
+std::atomic<uint32_t> g_connTaskNotifyRefs{0};
+std::atomic_flag g_endBusy = ATOMIC_FLAG_INIT;
+ble_session::ConnectionLifecycle g_connectionLifecycle;
+ble_session::GapAttemptCompletion g_gapAttemptCompletion;
+ble_npl_event g_gapFailureCommitEvent{};
+std::atomic<bool> g_gapFailureCommitEventQueued{false};
+bool g_gapCancelIssued = false;
+StaticSemaphore_t g_connWakeStorage;
+StaticSemaphore_t g_connStoppedStorage;
+SemaphoreHandle_t g_connWakeSemaphore = nullptr;
+SemaphoreHandle_t g_connStoppedSemaphore = nullptr;
 char g_targetAddr[18] = {0};
 uint8_t g_targetType = 0;
 bool g_targetTryAltType = false;
@@ -79,6 +106,106 @@ volatile uint32_t g_lastReportMs = 0;  // millis() of the last HID notification 
 
 BleKeyboardHost& self() { return BleKeyboardHost::getInstance(); }
 
+void notifyConnectionWorker() {
+  SemaphoreHandle_t wake = g_connWakeSemaphore;
+  if (!wake) return;
+  g_connTaskNotifyRefs.fetch_add(1, std::memory_order_acq_rel);
+  xSemaphoreGive(wake);
+  g_connTaskNotifyRefs.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool connectionOperationAborted() {
+  return g_teardownPending.load(std::memory_order_acquire) ||
+         g_disconnectRequested.load(std::memory_order_acquire) || g_connectionLifecycle.stopRequested() ||
+         g_connectionLifecycle.linkLossPending();
+}
+
+bool clientReleased() {
+  return !g_client || (g_disconnectObserved.load(std::memory_order_acquire) &&
+                       g_client->getConnHandle() == BLE_HS_CONN_HANDLE_NONE);
+}
+
+bool consumeLinkLossOnWorker() {
+  if (g_disconnectObserved.load(std::memory_order_acquire) && !clientReleased()) return false;
+  if (!g_connectionLifecycle.claimLinkLossCleanup()) return false;
+  self().onLinkDown();
+  return g_connectionLifecycle.finishWorker();
+}
+
+void performOwnedClientDisconnect() {
+  if (!g_client || !g_client->isConnected()) {
+    consumeLinkLossOnWorker();
+    return;
+  }
+  if (g_connectionLifecycle.phase() != ble_session::ConnectionPhase::Disconnecting)
+    g_connectionLifecycle.beginDisconnect();
+  if (g_client->isConnected()) {
+    g_disconnectObserved.store(false, std::memory_order_release);
+    g_disconnectPending.store(true, std::memory_order_release);
+    g_client->disconnect();
+  }
+  // NimBLE reports the callback before publishing DISCONNECTED. The callback
+  // only records link loss; wait for it to return and let this worker consume it.
+  const uint32_t started = millis();
+  while ((!clientReleased() || g_callbacksInFlight.load(std::memory_order_acquire) != 0) &&
+         millis() - started < 1000) {
+    xSemaphoreTake(g_connWakeSemaphore, pdMS_TO_TICKS(20));
+  }
+  if (clientReleased() && g_callbacksInFlight.load(std::memory_order_acquire) == 0) {
+    g_connectionLifecycle.requestLinkLoss();
+    consumeLinkLossOnWorker();
+    g_disconnectPending.store(false, std::memory_order_release);
+  }
+}
+
+bool disconnectClientFromWorker() {
+  if (!g_connectionLifecycle.beginDisconnect() &&
+      g_connectionLifecycle.phase() != ble_session::ConnectionPhase::Disconnecting)
+    return false;
+  performOwnedClientDisconnect();
+  return !g_client || !g_client->isConnected();
+}
+
+void finishWorkerTeardown() {
+  if (!g_teardownPending.load(std::memory_order_acquire) ||
+      !g_workerTeardownReady.load(std::memory_order_acquire) || g_connecting.load(std::memory_order_acquire) ||
+      g_callbacksInFlight.load(std::memory_order_acquire) != 0 ||
+      (g_disconnectPending.load(std::memory_order_acquire) && !clientReleased()) ||
+      (g_disconnectObserved.load(std::memory_order_acquire) && !clientReleased()) || (g_client && g_client->isConnected()))
+    return;
+  consumeLinkLossOnWorker();
+  if (g_connectionLifecycle.linkLossPending()) return;
+  if (!g_connectionLifecycle.finishWorker()) return;
+  g_workerStopped.store(true, std::memory_order_release);
+  if (g_connStoppedSemaphore) xSemaphoreGive(g_connStoppedSemaphore);
+  self().end();  // The worker parks; only the owner may delete it after this acknowledgement.
+}
+
+bool closeAllGapConnections(uint32_t timeoutMs) {
+  const uint32_t started = millis();
+  while (g_client && (g_client->isConnected() ||
+                      (g_disconnectObserved.load(std::memory_order_acquire) && !clientReleased()))) {
+    if (millis() - started >= timeoutMs) return false;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  return true;
+}
+
+void deleteDisconnectedClients() {
+  if (g_client && !g_client->isConnected() &&
+      (!g_disconnectObserved.load(std::memory_order_acquire) || clientReleased()))
+    NimBLEDevice::deleteClient(g_client);
+}
+
+bool retireUnreferencedConnectionWorker() {
+  if (!g_connTask) return true;
+  if (!g_workerStopped.load(std::memory_order_acquire) || g_connTaskNotifyRefs != 0) return false;
+  TaskHandle_t staleWorker = g_connTask;
+  g_connTask = nullptr;
+  vTaskDelete(staleWorker);
+  return true;
+}
+
 // Scan a HID Report Map descriptor for Usage Page (0x05 nn) items and note whether
 // a keyboard (0x07) or consumer (0x0C) page is present, plus a heuristic byte index
 // where the active code tends to live (keyboard reports: byte[2]; compact consumer
@@ -96,6 +223,14 @@ void parseReportMapHints(const uint8_t* map, size_t len) {
   }
   if (g_hasKeyboardPage) g_preferredByteIndex = 2;
   else if (g_hasConsumerPage) g_preferredByteIndex = 1;
+}
+
+void clearHidReportBindings() {
+  g_hasKeyboardPage = false;
+  g_hasConsumerPage = false;
+  g_preferredByteIndex = 0xFF;
+  g_lastGenericCode = 0;
+  g_lastReportMs = 0;
 }
 
 // Pick a representative "primary" code from a report that the standard keyboard
@@ -153,14 +288,17 @@ void onHidNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
 }
 
 bool setupHid(NimBLEClient* client) {
+  if (connectionOperationAborted()) return false;
   NimBLERemoteService* hid = client->getService(NimBLEUUID(kHidService));
-  if (!hid) return false;
+  if (!hid || connectionOperationAborted()) return false;
 
   // Prefer Report Protocol so we get full reports (and report ids) like a host.
   NimBLERemoteCharacteristic* proto = hid->getCharacteristic(NimBLEUUID(kCharProtocolMode));
+  if (connectionOperationAborted()) return false;
   if (proto && proto->canWrite()) {
     uint8_t mode = 1;  // 1 = Report Protocol, 0 = Boot Protocol
     proto->writeValue(&mode, 1, false);
+    if (connectionOperationAborted()) return false;
   }
 
   // Parse the HID Report Map for usage-page / byte-offset hints, so non-keyboard
@@ -170,8 +308,10 @@ bool setupHid(NimBLEClient* client) {
   g_preferredByteIndex = 0xFF;
   g_lastGenericCode = 0;
   if (NimBLERemoteCharacteristic* rmap = hid->getCharacteristic(NimBLEUUID(kCharReportMap))) {
+    if (connectionOperationAborted()) return false;
     if (rmap->canRead()) {
       NimBLEAttValue v = rmap->readValue();
+      if (connectionOperationAborted()) return false;
       parseReportMapHints(v.data(), v.size());
 #if FREEINK_BLE_HID_REPORT_DEBUG
       Serial.printf("[BleHid] report map: kbd=%d consumer=%d preferredByte=%d len=%u\n", g_hasKeyboardPage,
@@ -182,21 +322,28 @@ bool setupHid(NimBLEClient* client) {
 
   bool subscribed = false;
   const std::vector<NimBLERemoteCharacteristic*>& chars = hid->getCharacteristics(true);
+  if (connectionOperationAborted()) return false;
   for (NimBLERemoteCharacteristic* c : chars) {
+    if (connectionOperationAborted()) return false;
     if (!c) continue;
     if (c->getUUID() != NimBLEUUID(kCharReport) || !c->canNotify()) continue;
     // Report Reference descriptor (0x2908) byte[1] is the report type: 1=Input.
     bool isInput = true;
     NimBLERemoteDescriptor* ref = c->getDescriptor(NimBLEUUID(kDescReportReference));
+    if (connectionOperationAborted()) return false;
     if (ref) {
       NimBLEAttValue v = ref->readValue();
+      if (connectionOperationAborted()) return false;
       if (v.size() >= 2 && v[1] != 0x01) isInput = false;
     }
     if (isInput && c->subscribe(true, onHidNotify)) subscribed = true;
+    if (connectionOperationAborted()) return false;
   }
 
   if (!subscribed) {  // fallback: boot keyboard input report
+    if (connectionOperationAborted()) return false;
     NimBLERemoteCharacteristic* boot = hid->getCharacteristic(NimBLEUUID(kCharBootKbdInput));
+    if (connectionOperationAborted()) return false;
     if (boot && boot->canNotify() && boot->subscribe(true, onHidNotify)) subscribed = true;
   }
   return subscribed;
@@ -206,56 +353,139 @@ bool hasHidService(NimBLEClient* client) {
   return client && client->getService(NimBLEUUID(kHidService)) != nullptr;
 }
 
+void deferredGapFailureCommitEvent(struct ble_npl_event*) {
+  g_gapAttemptCompletion.commitFailureAfterHostCallback();
+  g_gapFailureCommitEventQueued = false;
+  notifyConnectionWorker();
+}
+
+ble_session::GapAttemptOutcome waitForGapAttemptResult() {
+  for (;;) {
+    const auto outcome = g_gapAttemptCompletion.outcome();
+    if (outcome == ble_session::GapAttemptOutcome::Connected) {
+      while (g_callbacksInFlight.load(std::memory_order_acquire) != 0)
+        xSemaphoreTake(g_connWakeSemaphore, pdMS_TO_TICKS(10));
+      return outcome;
+    }
+    if (outcome == ble_session::GapAttemptOutcome::Failed)
+      return outcome;
+
+    const bool cancelRequested = connectionOperationAborted();
+    if (!g_gapCancelIssued &&
+        g_connectionLifecycle.mayCancelGapFromWorker(true, cancelRequested, ble_gap_conn_active() != 0)) {
+      // GAP cancellation is performed by the same worker that started connect.
+      g_client->cancelConnect();
+      g_gapCancelIssued = true;
+    }
+
+    if (outcome == ble_session::GapAttemptOutcome::FailureDeferred && !g_gapFailureCommitEventQueued) {
+      auto* queue = nimble_port_get_dflt_eventq();
+      if (queue) {
+        g_gapFailureCommitEventQueued = true;
+        if (ble_npl_eventq_put(queue, &g_gapFailureCommitEvent) != 0) g_gapFailureCommitEventQueued = false;
+      }
+    }
+    xSemaphoreTake(g_connWakeSemaphore, portMAX_DELAY);
+  }
+}
+
+ble_session::GapAttemptOutcome startGapAttempt(const NimBLEAddress& addr) {
+  g_gapAttemptCompletion.reset();
+  g_gapCancelIssued = false;
+  g_disconnectObserved.store(false, std::memory_order_release);
+  if (!g_client->connect(addr, /*deleteAttributes=*/true, /*asyncConnect=*/true, /*exchangeMTU=*/true))
+    g_gapAttemptCompletion.publishImmediateFailure();
+  return waitForGapAttemptResult();
+}
+
 void doConnect(const char* addrStr, uint8_t type) {
-  if (!g_client) {
+  if (!g_client || !g_connectionLifecycle.claimWorker() || !g_connectionLifecycle.beginGap()) {
     self().onConnectFailed("BLE client unavailable");
+    g_connectionLifecycle.finishWorker();
     return;
   }
   NimBLEDevice::getScan()->stop();
+  if (connectionOperationAborted()) {
+    g_connectionLifecycle.finishWorker();
+    return;
+  }
   NimBLEAddress addr(std::string(addrStr), type);
-  if (!g_client->connect(addr)) {
+  auto outcome = startGapAttempt(addr);
+  if (outcome == ble_session::GapAttemptOutcome::Failed && g_targetTryAltType && !connectionOperationAborted()) {
 #if FREEINK_BLE_HID_SCAN_DEBUG
     Serial.printf("[BleHid] connect failed: %s type=%u err=%d\n", addrStr, type, g_client->getLastError());
 #endif
-    if (!g_targetTryAltType) {
-      self().onConnectFailed(g_client->getLastError() == BLE_HS_ETIMEOUT ? "Connect timeout" : "Connection failed");
-      return;
-    }
+    g_connectionLifecycle.finishWorker();
+    if (!g_connectionLifecycle.claimWorker() || !g_connectionLifecycle.beginGap()) return;
     type = type == 0 ? 1 : 0;
 #if FREEINK_BLE_HID_SCAN_DEBUG
     Serial.printf("[BleHid] retry connect: %s type=%u\n", addrStr, type);
 #endif
     addr = NimBLEAddress(std::string(addrStr), type);
-    if (!g_client->connect(addr)) {
-#if FREEINK_BLE_HID_SCAN_DEBUG
-      Serial.printf("[BleHid] connect failed: %s type=%u err=%d\n", addrStr, type, g_client->getLastError());
-#endif
-      self().onConnectFailed(g_client->getLastError() == BLE_HS_ETIMEOUT ? "Connect timeout" : "Connection failed");
-      return;
-    }
+    outcome = startGapAttempt(addr);
   }
-  if (!hasHidService(g_client)) {
+  if (outcome != ble_session::GapAttemptOutcome::Connected) {
+#if FREEINK_BLE_HID_SCAN_DEBUG
+    Serial.printf("[BleHid] connect failed: %s type=%u err=%d\n", addrStr, type, g_client->getLastError());
+#endif
+    self().onConnectFailed(g_client->getLastError() == BLE_HS_ETIMEOUT ? "Connect timeout" : "Connection failed");
+    g_connectionLifecycle.finishWorker();
+    return;
+  }
+  if (connectionOperationAborted() || !g_connectionLifecycle.beginGattDiscovery()) return;
+  if (connectionOperationAborted()) {
+    performOwnedClientDisconnect();
+    return;
+  }
+  const bool hasHid = hasHidService(g_client);
+  if (connectionOperationAborted()) {
+    performOwnedClientDisconnect();
+    return;
+  }
+  if (!hasHid) {
 #if FREEINK_BLE_HID_SCAN_DEBUG
     Serial.printf("[BleHid] no HID service: %s\n", addrStr);
 #endif
-    g_client->disconnect();
+    disconnectClientFromWorker();
     self().onConnectFailed("Not a HID device");
     return;
   }
-  if (!g_client->secureConnection()) {
+  if (connectionOperationAborted() || !g_connectionLifecycle.beginSecurity()) {
+    performOwnedClientDisconnect();
+    return;
+  }
+  const bool secured = g_client->secureConnection();
+  if (connectionOperationAborted()) {
+    performOwnedClientDisconnect();
+    return;
+  }
+  if (!secured) {
 #if FREEINK_BLE_HID_SCAN_DEBUG
     Serial.printf("[BleHid] security failed: %s err=%d\n", addrStr, g_client->getLastError());
 #endif
-    g_client->disconnect();
+    disconnectClientFromWorker();
     self().onConnectFailed("Pairing failed");
     return;
   }
-  if (!setupHid(g_client)) {
+  if (connectionOperationAborted() || !g_connectionLifecycle.beginHidSetup()) {
+    performOwnedClientDisconnect();
+    return;
+  }
+  const bool hidReady = setupHid(g_client);
+  if (connectionOperationAborted()) {
+    performOwnedClientDisconnect();
+    return;
+  }
+  if (!hidReady) {
 #if FREEINK_BLE_HID_SCAN_DEBUG
     Serial.printf("[BleHid] HID setup failed: %s\n", addrStr);
 #endif
-    g_client->disconnect();
+    disconnectClientFromWorker();
     self().onConnectFailed("No HID input report");
+    return;
+  }
+  if (connectionOperationAborted() || !g_connectionLifecycle.markReady()) {
+    performOwnedClientDisconnect();
     return;
   }
   self().onLinkUp(addrStr, nullptr, type);  // name resolved from scan/bond lists
@@ -263,9 +493,44 @@ void doConnect(const char* addrStr, uint8_t type) {
 
 void connTaskFn(void*) {
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    doConnect(g_targetAddr, g_targetType);
-    g_connecting = false;
+    xSemaphoreTake(g_connWakeSemaphore, portMAX_DELAY);
+    if (g_workerStopped.load(std::memory_order_acquire)) continue;
+    if (g_teardownPending.load(std::memory_order_acquire)) {
+      // A queued, not yet started connection can be canceled without entering
+      // NimBLE. An in-flight operation can't reach this branch until it returns.
+      g_targetPending.store(false, std::memory_order_release);
+      g_connecting.store(false, std::memory_order_release);
+      self().onConnectFailed("Connection canceled");
+      NimBLEScan* scan = NimBLEDevice::getScan();
+      if (scan && scan->isScanning()) scan->stop();
+      if (g_client && g_client->isConnected()) performOwnedClientDisconnect();
+      finishWorkerTeardown();
+      if (!g_workerStopped.load(std::memory_order_acquire)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        notifyConnectionWorker();
+      }
+      continue;
+    }
+    if (g_connectionLifecycle.linkLossPending()) consumeLinkLossOnWorker();
+    if (g_disconnectRequested.exchange(false, std::memory_order_acq_rel)) {
+      if (g_targetPending.exchange(false, std::memory_order_acq_rel)) {
+        g_connecting.store(false, std::memory_order_release);
+        connecting_ = false;
+      }
+      disconnectClientFromWorker();
+    }
+    if (g_targetPending.exchange(false, std::memory_order_acq_rel)) {
+      doConnect(g_targetAddr, g_targetType);
+      g_connecting.store(false, std::memory_order_release);
+      if (g_teardownPending.load(std::memory_order_acquire)) notifyConnectionWorker();
+      if (g_connectionLifecycle.linkLossPending()) consumeLinkLossOnWorker();
+      if (g_disconnectRequested.exchange(false, std::memory_order_acq_rel)) disconnectClientFromWorker();
+    }
+    if (g_teardownPending.load(std::memory_order_acquire)) finishWorkerTeardown();
+    if (g_connectionLifecycle.linkLossPending() && !clientReleased()) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+      notifyConnectionWorker();
+    }
   }
 }
 
@@ -305,7 +570,28 @@ class ScanCB : public NimBLEScanCallbacks {
 };
 
 class ClientCB : public NimBLEClientCallbacks {
-  void onDisconnect(NimBLEClient*, int) override { self().onLinkDown(); }
+  void onConnect(NimBLEClient*) override {
+    g_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    g_connectionLifecycle.markLinkEstablished();
+    g_gapAttemptCompletion.publishConnected();
+    notifyConnectionWorker();
+    g_callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  void onConnectFail(NimBLEClient*, int reason) override {
+    (void)reason;
+    g_gapAttemptCompletion.deferFailure();
+    notifyConnectionWorker();
+  }
+  void onDisconnect(NimBLEClient*, int reason) override {
+    (void)reason;
+    g_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    if (g_connectionLifecycle.phase() == ble_session::ConnectionPhase::GapConnect)
+      g_gapAttemptCompletion.deferFailure();
+    g_connectionLifecycle.requestLinkLoss();
+    g_disconnectObserved.store(true, std::memory_order_release);
+    notifyConnectionWorker();
+    g_callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+  }
   void onPassKeyEntry(NimBLEConnInfo& connInfo) override { NimBLEDevice::injectPassKey(connInfo, 123456); }
   uint32_t onPassKeyDisplay(NimBLEConnInfo&) override {
     const uint32_t passkey = NimBLEDevice::getSecurityPasskey();
@@ -330,7 +616,15 @@ ClientCB g_clientCb;
 
 // --- Lifecycle ---------------------------------------------------------------
 bool BleKeyboardHost::begin(const char* hostName) {
+  if (g_teardownPending.load(std::memory_order_acquire) || g_workerStopped.load(std::memory_order_acquire) ||
+      g_connecting.load(std::memory_order_acquire) || g_connectionLifecycle.workerActive())
+    return false;
   if (begun_) return true;
+  if (!retireUnreferencedConnectionWorker()) return false;
+  if (!g_connWakeSemaphore) g_connWakeSemaphore = xSemaphoreCreateBinaryStatic(&g_connWakeStorage);
+  if (!g_connStoppedSemaphore) g_connStoppedSemaphore = xSemaphoreCreateBinaryStatic(&g_connStoppedStorage);
+  if (!g_connWakeSemaphore || !g_connStoppedSemaphore) return false;
+  while (xSemaphoreTake(g_connStoppedSemaphore, 0) == pdTRUE) {}
 
 #if FREEINK_BLE_HID_SCAN_DEBUG
   Serial.printf("[BleHid] begin: host='%s' bonds=%u\n", hostName ? hostName : "FreeInk", bondCount_);
@@ -355,6 +649,8 @@ bool BleKeyboardHost::begin(const char* hostName) {
     Serial.println("[BleHid] begin: NimBLEDevice::init() failed");
     return false;
   }
+  g_gapFailureCommitEventQueued = false;
+  ble_npl_event_init(&g_gapFailureCommitEvent, deferredGapFailureCommitEvent, nullptr);
 
   // HID page-turner reports are a few bytes; request the minimum ATT MTU so the
   // host doesn't reserve large per-connection GATT buffers. On RAM-constrained
@@ -418,7 +714,19 @@ bool BleKeyboardHost::begin(const char* hostName) {
   g_client->setConnectionParams(/*minInterval=*/12, /*maxInterval=*/24, /*latency=*/0, /*timeout=*/800);
   g_client->setClientCallbacks(&g_clientCb, false);
 
-  xTaskCreate(connTaskFn, "ble-conn", 4096, nullptr, 3, &g_connTask);
+  g_connecting.store(false, std::memory_order_release);
+  g_targetPending.store(false, std::memory_order_release);
+  g_disconnectRequested.store(false, std::memory_order_release);
+  g_disconnectObserved.store(false, std::memory_order_release);
+  g_disconnectPending.store(false, std::memory_order_release);
+  g_workerStopped.store(false, std::memory_order_release);
+  g_workerTeardownReady.store(false, std::memory_order_release);
+  if (xTaskCreate(connTaskFn, "ble-conn", 4096, nullptr, 3, &g_connTask) != pdPASS) {
+    NimBLEDevice::deleteClient(g_client);
+    g_client = nullptr;
+    NimBLEDevice::deinit(true);
+    return false;
+  }
   begun_ = true;
 #if FREEINK_BLE_HID_SCAN_DEBUG
   Serial.println("[BleHid] begin: ok");
@@ -426,60 +734,34 @@ bool BleKeyboardHost::begin(const char* hostName) {
   return true;
 }
 
-void BleKeyboardHost::end() {
-  if (!begun_) return;
-  begun_ = false;
-
-  NimBLEScan* scan = NimBLEDevice::getScan();
-  if (scan && scan->isScanning()) scan->stop();
-
-  // If auto-reconnect is in the middle of g_client->connect(), do not delete the
-  // worker or deinit NimBLE under it. Let the blocking connect path unwind first;
-  // killing it inside NimBLE leaves host/controller state inconsistent and can
-  // crash on Bluetooth-off, sleep, or the next begin().
-  if (g_connecting && g_client) g_client->cancelConnect();
-  const uint32_t waitStart = millis();
-  while (g_connecting && millis() - waitStart < kTeardownConnectWaitMs) {
-    vTaskDelay(pdMS_TO_TICKS(20));
-  }
-
-  // Kill the connection worker once it is idle so it can't run doConnect() against
-  // the stack while we tear it down.
+void BleKeyboardHost::completeStoppedState() {
+  if (!g_workerStopped.load(std::memory_order_acquire) || g_connecting.load(std::memory_order_acquire) ||
+      g_callbacksInFlight.load(std::memory_order_acquire) != 0 || (g_client && g_client->isConnected()))
+    return;
+  if (g_disconnectPending.load(std::memory_order_acquire) && !clientReleased()) return;
+  if (g_disconnectObserved.load(std::memory_order_acquire) && !clientReleased()) return;
+  // The worker is parked after its acknowledgement. No NimBLE operation can race
+  // deletion; the static wake semaphore is intentionally retained across cycles.
+  if (g_connTask && g_connTaskNotifyRefs != 0) return;
   if (g_connTask) {
-    vTaskDelete(g_connTask);
+    TaskHandle_t finishedWorker = g_connTask;
     g_connTask = nullptr;
+    vTaskDelete(finishedWorker);
   }
-  g_connecting = false;
-
-  // Close the link and explicitly delete the client BEFORE deinit. This is critical:
-  // NimBLE keeps a fixed-size client array (m_pClients) that survives deinit/init, and
-  // deleteClient() DEFERS deletion while the client is CONNECTED/DISCONNECTING (it sets
-  // a flag and disconnects async). deinit() then tears down the host before that
-  // deferred delete runs, so the slot leaks — and the next begin()'s createClient()
-  // returns null forever (BLE can't restart). Waiting for a real disconnect, then
-  // deleting while DISCONNECTED, frees the slot for good.
   if (g_client) {
-    if (g_client->isConnected()) g_client->disconnect();
-    for (int i = 0; i < 60 && g_client->isConnected(); ++i) {
-      vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    vTaskDelay(pdMS_TO_TICKS(150));  // let DISCONNECTING settle to DISCONNECTED
     NimBLEDevice::deleteClient(g_client);
     g_client = nullptr;
   }
-
-  // Free the NimBLE host + BT controller memory back to the heap. Bonds live in
-  // NVS and survive this; begin() re-initializes cleanly. Retry once if the stack
-  // didn't fully tear down (stop raced something), so re-init isn't a no-op.
   NimBLEDevice::deinit(true);
-  if (NimBLEDevice::isInitialized()) {
-    vTaskDelay(pdMS_TO_TICKS(50));
-    NimBLEDevice::deinit(true);
-  }
-  g_connecting = false;
+  if (NimBLEDevice::isInitialized()) return;
   g_lastGenericCode = 0;
   g_lastReportMs = 0;
-
+  g_connecting.store(false, std::memory_order_release);
+  g_targetPending.store(false, std::memory_order_release);
+  g_disconnectRequested.store(false, std::memory_order_release);
+  g_workerStopped.store(false, std::memory_order_release);
+  g_workerTeardownReady.store(false, std::memory_order_release);
+  g_connectionLifecycle.finishTeardown();
   portENTER_CRITICAL(&g_mux);
   connected_ = false;
   connecting_ = false;
@@ -489,13 +771,100 @@ void BleKeyboardHost::end() {
   ringTail_ = 0;
   heldUsage_ = 0;
   portEXIT_CRITICAL(&g_mux);
+  begun_ = false;
+  g_teardownPending.store(false, std::memory_order_release);
 }
 
+void BleKeyboardHost::end() {
+  const bool calledFromConnWorker = g_connTask && xTaskGetCurrentTaskHandle() == g_connTask;
+  const bool workerExists = g_connTask != nullptr;
+  const bool teardownAlreadyPending = g_teardownPending.load(std::memory_order_acquire);
+  const bool firstStopRequest = !teardownAlreadyPending;
+  if (!begun_ && !teardownAlreadyPending) return;
+  if (teardownAlreadyPending && !firstStopRequest && !calledFromConnWorker) {
+    return;
+  }
+  if (firstStopRequest) {
+    g_teardownPending.store(true, std::memory_order_release);
+    g_connectionLifecycle.requestStop();
+  }
+  g_workerTeardownReady.store(true, std::memory_order_release);
+  if (calledFromConnWorker && g_workerStopped.load(std::memory_order_acquire)) {
+    xSemaphoreTake(g_connWakeSemaphore, portMAX_DELAY);
+    return;
+  }
+  if (!calledFromConnWorker && workerExists) {
+    if (workerExists && !calledFromConnWorker) notifyConnectionWorker();
+    return;
+  }
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  if (scan && scan->isScanning()) scan->stop();
+  if (!workerExists) {
+    if (g_client && g_client->isConnected()) {
+      g_client->disconnect();
+      const uint16_t handle = g_client->getConnInfo().getConnHandle();
+      if (handle != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    if (!closeAllGapConnections(800)) return;
+    vTaskDelay(pdMS_TO_TICKS(150));
+    deleteDisconnectedClients();
+    g_client = nullptr;
+    NimBLEDevice::deinit(true);
+    if (NimBLEDevice::isInitialized()) return;
+    g_lastGenericCode = 0;
+    g_lastReportMs = 0;
+    connected_ = false;
+    connecting_ = false;
+    scanning_ = false;
+    g_workerStopped.store(false, std::memory_order_release);
+    g_connectionLifecycle.finishTeardown();
+    begun_ = false;
+    g_teardownPending.store(false, std::memory_order_release);
+    return;
+  }
+  notifyConnectionWorker();
+}
+
+bool BleKeyboardHost::end(uint32_t timeoutMs) {
+  if (g_endBusy.test_and_set(std::memory_order_acquire)) return false;
+  struct EndBusyRelease {
+    ~EndBusyRelease() { g_endBusy.clear(std::memory_order_release); }
+  } release;
+  if (!begun_ && !g_teardownPending.load(std::memory_order_acquire)) return true;
+  end();
+  if (g_workerStopped.load(std::memory_order_acquire)) {
+    completeStoppedState();
+    return !g_teardownPending.load(std::memory_order_acquire);
+  }
+  if (!g_connStoppedSemaphore || xSemaphoreTake(g_connStoppedSemaphore, pdMS_TO_TICKS(timeoutMs)) != pdTRUE)
+    return false;
+  completeStoppedState();
+  return !g_teardownPending.load(std::memory_order_acquire);
+}
+
+bool BleKeyboardHost::isStopping() const { return g_teardownPending.load(std::memory_order_acquire); }
+
 void BleKeyboardHost::poll() {
+  if (g_teardownPending.load(std::memory_order_acquire)) {
+    if (g_workerStopped.load(std::memory_order_acquire) &&
+        !g_endBusy.test_and_set(std::memory_order_acquire)) {
+      completeStoppedState();
+      g_endBusy.clear(std::memory_order_release);
+    }
+    return;
+  }
   if (!begun_) return;
 
   // Reflect the live scanner state.
   scanning_ = NimBLEDevice::getScan()->isScanning();
+
+  // Route a missed or not-yet-claimed callback to the owner task. poll() only
+  // observes state; it never calls NimBLEClient::disconnect itself.
+  if (g_client && connected_ && !g_client->isConnected() && !g_connectionLifecycle.linkLossPending()) {
+    g_connectionLifecycle.requestLinkLoss();
+    disconnect();
+  }
+  if (g_connectionLifecycle.linkLossPending()) disconnect();
 
   // Held-key release. Page-turner remotes stream a held key (and many omit a clean
   // release frame), so we do NOT synthesize host-side auto-repeat — that turned one
@@ -514,7 +883,8 @@ void BleKeyboardHost::poll() {
   }
 
   // Auto-reconnect to a bonded HID peripheral.
-  if (!connected_ && !g_connecting && !scanning_ && bondCount_ > 0) {
+  if (!connected_ && !g_connecting.load(std::memory_order_acquire) && !scanning_ && bondCount_ > 0 &&
+      !g_teardownPending.load(std::memory_order_acquire)) {
     const uint32_t now = millis();
     if (now - g_lastReconnectMs > kReconnectBackoffMs) {
       g_lastReconnectMs = now;
@@ -527,21 +897,12 @@ void BleKeyboardHost::poll() {
 
 // --- Discovery ---------------------------------------------------------------
 void BleKeyboardHost::startScan(uint32_t ms) {
-  if (!begun_) {
+  if (!begun_ || g_teardownPending.load(std::memory_order_acquire) || g_connectionLifecycle.workerActive() ||
+      g_connecting.load(std::memory_order_acquire)) {
 #if FREEINK_BLE_HID_SCAN_DEBUG
     Serial.println("[BleHid] scan start ignored: host not begun");
 #endif
     return;
-  }
-  if (g_connecting && g_client) {
-#if FREEINK_BLE_HID_SCAN_DEBUG
-    Serial.println("[BleHid] scan start: cancelling pending reconnect");
-#endif
-    g_client->cancelConnect();
-    const uint32_t waitStart = millis();
-    while (g_connecting && millis() - waitStart < kTeardownConnectWaitMs) {
-      vTaskDelay(pdMS_TO_TICKS(20));
-    }
   }
   portENTER_CRITICAL(&g_mux);
   deviceCount_ = 0;
@@ -560,7 +921,8 @@ void BleKeyboardHost::startScan(uint32_t ms) {
 }
 
 void BleKeyboardHost::stopScan() {
-  if (!begun_) return;
+  if (!begun_ || g_teardownPending.load(std::memory_order_acquire) || g_connectionLifecycle.workerActive() ||
+      g_connecting.load(std::memory_order_acquire)) return;
 #if FREEINK_BLE_HID_SCAN_DEBUG
   Serial.printf("[BleHid] scan stop: wasScanning=%d devices=%u\n", NimBLEDevice::getScan()->isScanning() ? 1 : 0,
                 deviceCount_);
@@ -583,7 +945,11 @@ void BleKeyboardHost::releaseScanResults() {
 
 // --- Connection --------------------------------------------------------------
 bool BleKeyboardHost::connect(const char* addr) {
-  if (!begun_ || !addr || g_connecting) return false;
+  if (!begun_ || g_teardownPending.load(std::memory_order_acquire) || g_workerStopped.load(std::memory_order_acquire) ||
+      !addr || g_connecting.load(std::memory_order_acquire) || !g_connectionLifecycle.reconnectAllowed())
+    return false;
+  bool expected = false;
+  if (!g_connecting.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return false;
 
   uint8_t type = 0;
   bool knownType = false;
@@ -606,17 +972,19 @@ bool BleKeyboardHost::connect(const char* addr) {
   g_targetAddr[sizeof(g_targetAddr) - 1] = '\0';
   g_targetType = type;
   g_targetTryAltType = !knownType;
-  g_connecting = true;
   connecting_ = true;
   connectFailed_ = false;
   pairingPasskeyReady_ = false;
   connectFailure_[0] = '\0';
-  if (g_connTask) xTaskNotifyGive(g_connTask);
+  g_targetPending.store(true, std::memory_order_release);
+  notifyConnectionWorker();
   return true;
 }
 
 void BleKeyboardHost::disconnect() {
-  if (g_client && g_client->isConnected()) g_client->disconnect();
+  if (!begun_ || g_teardownPending.load(std::memory_order_acquire)) return;
+  g_disconnectRequested.store(true, std::memory_order_release);
+  notifyConnectionWorker();
 }
 
 // --- Pairings ----------------------------------------------------------------
@@ -954,10 +1322,21 @@ void BleKeyboardHost::onLinkUp(const char* addr, const char* name, uint8_t type)
 }
 
 void BleKeyboardHost::onLinkDown() {
+  clearHidReportBindings();
+  resetInputState();
   connected_ = false;
   connecting_ = false;
+}
+
+void BleKeyboardHost::resetInputState() {
   portENTER_CRITICAL(&g_mux);
+  ringHead_ = 0;
+  ringTail_ = 0;
   heldUsage_ = 0;
+  heldMods_ = 0;
+  heldSince_ = 0;
+  lastRepeat_ = 0;
+  memset(prevKeys_, 0, sizeof(prevKeys_));
   portEXIT_CRITICAL(&g_mux);
 }
 
@@ -1039,6 +1418,8 @@ namespace freeink {
 
 bool BleKeyboardHost::begin(const char*) { return false; }
 void BleKeyboardHost::end() {}
+bool BleKeyboardHost::end(uint32_t) { return true; }
+bool BleKeyboardHost::isStopping() const { return false; }
 void BleKeyboardHost::poll() {}
 void BleKeyboardHost::startScan(uint32_t) {}
 void BleKeyboardHost::stopScan() {}
@@ -1059,6 +1440,7 @@ void BleKeyboardHost::onScanResultIngest(const char*, const char*, int, uint8_t,
 void BleKeyboardHost::onReportIngest(const uint8_t*, size_t) {}
 void BleKeyboardHost::onLinkUp(const char*, const char*, uint8_t) {}
 void BleKeyboardHost::onLinkDown() {}
+void BleKeyboardHost::resetInputState() {}
 void BleKeyboardHost::onConnectFailed(const char*) {}
 bool BleKeyboardHost::takeConnectFailure(char*, size_t) { return false; }
 void BleKeyboardHost::onPairingPasskey(uint32_t) {}
