@@ -86,13 +86,14 @@ class BleKeyboardHost {
   // capability is compiled out.
   bool begin(const char* hostName = "FreeInk");
 
-  // Fully tear down the BLE stack: stop scanning, drop the link, delete the
-  // connection task, and NimBLEDevice::deinit() so the NimBLE host + controller
-  // RAM (tens of KB) is returned to the heap. Use this — not disconnect() — when
-  // the user turns Bluetooth off, so memory-hungry work (e.g. EPUB inflate) can
-  // allocate again. Bonds persist in NVS; begin() re-inits cleanly afterwards.
+  // Fully tear down the BLE stack. Stop/disconnect is requested from the
+  // connection worker, which acknowledges only after its NimBLE operations and
+  // disconnect callback have completed. A timeout leaves the worker, client and
+  // stack alive; call end() again to finish teardown. Bonds persist in NVS.
   // Must run at normal CPU frequency (controller deinit), like begin().
   void end();
+  bool end(uint32_t timeoutMs);
+  bool isStopping() const;
 
   // Pump per main-loop iteration: drives auto-reconnect and key auto-repeat.
   // Cheap; never blocks.
@@ -119,6 +120,7 @@ class BleKeyboardHost {
   void disconnect();
   bool isConnected() const { return connected_; }
   bool isConnecting() const { return connecting_; }
+  void resetInputState();
   const char* connectedName() const { return connName_; }
   bool takeConnectFailure(char* out, size_t outLen);
   bool takePairingPasskey(uint32_t& out);
@@ -143,6 +145,7 @@ class BleKeyboardHost {
   void onPairingPasskey(uint32_t passkey);
 
  private:
+  void completeStoppedState();
   void enqueue(const KeyEvent& ev);    // ring push (spinlock-guarded)
   void emitUsage(uint8_t usage, uint8_t mods);  // translate + enqueue
   void persistBonds();
